@@ -20,6 +20,13 @@ const COUNT_MAX_WORKGROUPS = 256;
 const COUNT_ARGS_BYTES = 16;
 const COUNT_RESULT_BYTES = 4;
 
+/**
+ * Readback buffers kept in flight. `mapAsync` has a few frames of latency, so
+ * rotating through several buffers lets the count keep updating without
+ * blocking the render loop. When all are busy the count is skipped for a frame.
+ */
+const COUNT_READBACK_BUFFERS = 3;
+
 const CLEAR_COLOR: GPUColor = { r: 0.043, g: 0.051, b: 0.078, a: 1 };
 
 const BLEND: GPUBlendState = {
@@ -35,32 +42,27 @@ const BLEND: GPUBlendState = {
   },
 };
 
-type SampleRequest = {
-  totalDots: number;
-  seed: number;
-  resolve: (inside: number) => void;
-  reject: (reason: unknown) => void;
-};
-
 export type DotRenderer = {
   /** Number of dots to draw. Positions come from the shader, so this is free. */
   setCount(count: number): void;
   /** Selects a different deterministic sample. */
   setSeed(seed: number): void;
   /**
-   * Counts, on the GPU, how many of the current dots fall inside the unit
-   * circle. Rejects if a newer request supersedes this one or the renderer is
-   * destroyed.
+   * Subscribes to the GPU count of dots inside the circle. The listener is
+   * called after each frame for which a count was read back. Returns an
+   * unsubscribe function.
    */
-  requestSample(): Promise<number>;
+  onSample(listener: (inside: number) => void): () => void;
   destroy(): void;
 };
 
 /**
  * Sets up a WebGPU render pass that draws `count` bouncing dots and returns
  * handles for changing the count and seed. Positions never leave the GPU: the
- * only per-frame upload is the 16-byte uniform below. Sampling uses a compute
- * pass that shares the shader's sampling functions and reads back one number.
+ * only per-frame uploads are a 16-byte uniform and 16-byte count arguments. A
+ * compute pass sharing the shader's animation functions counts the dots inside
+ * the circle each frame, and the result is read back without stalling the
+ * render loop.
  */
 export async function createDotRenderer(
   canvas: HTMLCanvasElement,
@@ -104,7 +106,7 @@ export async function createDotRenderer(
   });
 
   // The compute pass shares the shader module, so it calls the exact same
-  // `dot_position` used to place the dots.
+  // `dot_animated_position` used to place and colour the dots.
   const countPipeline = device.createComputePipeline({
     label: "dot counting",
     layout: "auto",
@@ -132,11 +134,16 @@ export async function createDotRenderer(
       GPUBufferUsage.COPY_DST,
   });
 
-  const countReadbackBuffer = device.createBuffer({
-    label: "dot count readback",
-    size: COUNT_RESULT_BYTES,
-    usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
-  });
+  const countReadbackBuffers = Array.from(
+    { length: COUNT_READBACK_BUFFERS },
+    (_, index) =>
+      device.createBuffer({
+        label: `dot count readback ${index}`,
+        size: COUNT_RESULT_BYTES,
+        usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
+      }),
+  );
+  const readbackBusy = new Array<boolean>(COUNT_READBACK_BUFFERS).fill(false);
 
   const uniformBytes = new ArrayBuffer(UNIFORM_BYTES);
   const uniformFloats = new Float32Array(uniformBytes);
@@ -144,6 +151,7 @@ export async function createDotRenderer(
 
   const countArgsBytes = new ArrayBuffer(COUNT_ARGS_BYTES);
   const countArgsUints = new Uint32Array(countArgsBytes);
+  const countArgsFloats = new Float32Array(countArgsBytes);
   const zeroCount = new Uint32Array(1);
 
   const bindGroup = device.createBindGroup({
@@ -160,14 +168,14 @@ export async function createDotRenderer(
     ],
   });
 
+  const sampleListeners = new Set<(inside: number) => void>();
+
   let count = 0;
   let seed = 0;
   let elapsed = 0;
   let lastFrame = performance.now();
   let requestId = 0;
   let destroyed = false;
-  let pendingSample: SampleRequest | null = null;
-  let sampling = false;
 
   void device.lost.then((info) => {
     if (!destroyed) {
@@ -175,71 +183,66 @@ export async function createDotRenderer(
     }
   });
 
-  const runPendingSample = async () => {
-    if (sampling || !pendingSample) return;
-
-    sampling = true;
-    const request = pendingSample;
-    pendingSample = null;
-
-    try {
-      if (request.totalDots === 0) {
-        request.resolve(0);
-        return;
-      }
-
-      countArgsUints[0] = request.totalDots >>> 0;
-      countArgsUints[1] = request.seed >>> 0;
-      countArgsUints[2] = 0;
-      countArgsUints[3] = 0;
-
-      device.queue.writeBuffer(countArgsBuffer, 0, countArgsBytes);
-      device.queue.writeBuffer(countResultBuffer, 0, zeroCount);
-
-      const encoder = device.createCommandEncoder({ label: "count dots" });
-      const pass = encoder.beginComputePass();
-      pass.setPipeline(countPipeline);
-      pass.setBindGroup(0, countBindGroup);
-      pass.dispatchWorkgroups(
-        Math.min(
-          COUNT_MAX_WORKGROUPS,
-          Math.ceil(request.totalDots / COUNT_WORKGROUP_SIZE),
-        ),
-      );
-      pass.end();
-      encoder.copyBufferToBuffer(
-        countResultBuffer,
-        0,
-        countReadbackBuffer,
-        0,
-        COUNT_RESULT_BYTES,
-      );
-      device.queue.submit([encoder.finish()]);
-
-      await countReadbackBuffer.mapAsync(GPUMapMode.READ);
-      const inside = new Uint32Array(countReadbackBuffer.getMappedRange())[0];
-      countReadbackBuffer.unmap();
-      request.resolve(inside);
-    } catch (error) {
-      request.reject(error);
-    } finally {
-      sampling = false;
-      void runPendingSample();
-    }
+  const notifySample = (inside: number) => {
+    if (destroyed) return;
+    for (const listener of sampleListeners) listener(inside);
   };
 
-  const requestSample = () => {
-    if (destroyed) {
-      return Promise.reject(new Error("The dot renderer has been destroyed."));
+  /**
+   * Records a count for the current frame into `encoder`, reusing the uniforms
+   * already uploaded for the render. Returns the readback slot, or `null` when
+   * there is nothing to count or every readback buffer is still in flight.
+   */
+  const recordCount = (encoder: GPUCommandEncoder): number | null => {
+    if (count === 0) {
+      notifySample(0);
+      return null;
     }
 
-    return new Promise<number>((resolve, reject) => {
-      pendingSample?.reject(
-        new Error("A newer sample request replaced this one."),
-      );
-      pendingSample = { totalDots: count, seed, resolve, reject };
-      void runPendingSample();
-    });
+    const slot = readbackBusy.indexOf(false);
+    if (slot === -1) return null;
+
+    countArgsUints[0] = count >>> 0;
+    countArgsUints[1] = seed >>> 0;
+    countArgsFloats[2] = elapsed;
+    countArgsUints[3] = 0;
+    device.queue.writeBuffer(countArgsBuffer, 0, countArgsBytes);
+    device.queue.writeBuffer(countResultBuffer, 0, zeroCount);
+
+    const pass = encoder.beginComputePass({ label: "count dots" });
+    pass.setPipeline(countPipeline);
+    pass.setBindGroup(0, countBindGroup);
+    pass.dispatchWorkgroups(
+      Math.min(COUNT_MAX_WORKGROUPS, Math.ceil(count / COUNT_WORKGROUP_SIZE)),
+    );
+    pass.end();
+    encoder.copyBufferToBuffer(
+      countResultBuffer,
+      0,
+      countReadbackBuffers[slot],
+      0,
+      COUNT_RESULT_BYTES,
+    );
+
+    readbackBusy[slot] = true;
+    return slot;
+  };
+
+  /** Maps a submitted readback slot and publishes its value once it lands. */
+  const readCount = (slot: number) => {
+    const buffer = countReadbackBuffers[slot];
+    void (async () => {
+      try {
+        await buffer.mapAsync(GPUMapMode.READ);
+        const inside = new Uint32Array(buffer.getMappedRange())[0];
+        buffer.unmap();
+        notifySample(inside);
+      } catch {
+        // The buffer was destroyed or the device was lost; drop this sample.
+      } finally {
+        readbackBusy[slot] = false;
+      }
+    })();
   };
 
   const resizeToDisplaySize = () => {
@@ -285,7 +288,12 @@ export async function createDotRenderer(
     pass.setBindGroup(0, bindGroup);
     pass.draw(6, count);
     pass.end();
+
+    // Count the frame that was just drawn, using the same `elapsed`/`seed`.
+    const countSlot = recordCount(encoder);
     device.queue.submit([encoder.finish()]);
+
+    if (countSlot !== null) readCount(countSlot);
 
     requestId = requestAnimationFrame(frame);
   };
@@ -299,16 +307,20 @@ export async function createDotRenderer(
     setSeed(nextSeed: number) {
       seed = nextSeed >>> 0;
     },
-    requestSample,
+    onSample(listener: (inside: number) => void) {
+      sampleListeners.add(listener);
+      return () => {
+        sampleListeners.delete(listener);
+      };
+    },
     destroy() {
       destroyed = true;
       cancelAnimationFrame(requestId);
-      pendingSample?.reject(new Error("The dot renderer has been destroyed."));
-      pendingSample = null;
+      sampleListeners.clear();
       uniformBuffer.destroy();
       countArgsBuffer.destroy();
       countResultBuffer.destroy();
-      countReadbackBuffer.destroy();
+      for (const buffer of countReadbackBuffers) buffer.destroy();
       device.destroy();
     },
   };

@@ -10,7 +10,7 @@ import init from "./pkg/rust_crate";
 import "./App.css";
 
 const MIN_DOTS = 1_000;
-const MAX_DOTS = 4_000_000;
+const MAX_DOTS = 2_000_000;
 const DEFAULT_DOTS = 100_000;
 const SLIDER_STEPS = 1_000;
 
@@ -23,15 +23,13 @@ const dotsToSlider = (dots: number) =>
     (Math.log(dots / MIN_DOTS) / Math.log(MAX_DOTS / MIN_DOTS)) * SLIDER_STEPS,
   );
 
-type Sample = { dots: number; seed: number; inside: number };
-
 function App() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const rendererRef = useRef<DotRenderer | null>(null);
 
   const [slider, setSlider] = useState(() => dotsToSlider(DEFAULT_DOTS));
   const [seed, setSeed] = useState(0);
-  const [sample, setSample] = useState<Sample | null>(null);
+  const [inside, setInside] = useState<number | null>(null);
   const [wasmReady, setWasmReady] = useState(false);
   const [rendererReady, setRendererReady] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -88,36 +86,25 @@ function App() {
     const renderer = rendererRef.current;
     if (!renderer) return;
 
-    let cancelled = false;
-    void renderer.requestSample().then(
-      (inside) => {
-        if (!cancelled) setSample({ dots: numberOfDots, seed, inside });
-      },
-      () => {
-        // A newer request superseded this one, or the renderer was destroyed.
-      },
-    );
-
-    return () => {
-      cancelled = true;
-    };
-  }, [rendererReady, numberOfDots, seed]);
+    return renderer.onSample(setInside);
+  }, [rendererReady]);
 
   const changeNumberOfDots = useCallback(
     (event: ChangeEvent<HTMLInputElement>) => {
+      setInside(null);
       setSlider(Number(event.target.value));
     },
     [],
   );
 
   const resample = useCallback(() => {
+    setInside(null);
     setSeed((current) => (current + 1) % 0x7fffffff);
   }, []);
 
-  const pending =
-    sample === null || sample.dots !== numberOfDots || sample.seed !== seed;
+  const pending = inside === null;
   const piEstimate =
-    sample && sample.dots > 0 ? (4 * sample.inside) / sample.dots : 0;
+    inside !== null && numberOfDots > 0 ? (4 * inside) / numberOfDots : 0;
   const piError = Math.abs(piEstimate - Math.PI);
 
   return (
@@ -126,8 +113,8 @@ function App() {
         <h1>Monte Carlo π</h1>
         <p className="lede">
           Every dot is created, animated, and counted by the same WGSL shader —
-          the 16-byte uniform is the only per-frame upload, and a single number
-          comes back for the estimate.
+          the count is recomputed after every frame, so the estimate moves with
+          the dots as they bounce across the circle.
         </p>
       </header>
 
@@ -155,7 +142,7 @@ function App() {
         </div>
         <div>
           <dt>inside</dt>
-          <dd>{pending ? "…" : sample.inside.toLocaleString("en-US")}</dd>
+          <dd>{pending ? "…" : inside.toLocaleString("en-US")}</dd>
         </div>
         <div>
           <dt>dots</dt>

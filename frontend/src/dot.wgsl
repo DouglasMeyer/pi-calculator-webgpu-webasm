@@ -1,9 +1,10 @@
 // Dots are generated entirely on the GPU: dot `i` is placed by hashing a
 // seed-shifted index and animated by folding a straight-line path back inside
-// the square. The same sampling functions count how many dots fall inside the
-// circle, so the reported estimate always describes the picture on screen.
-// The only data sent per frame is the 16-byte uniform below, so the dot count
-// is limited by fill rate rather than by upload bandwidth.
+// the square. The same sampling and animation functions count how many dots
+// are inside the circle *on this frame*, so the reported estimate always
+// describes the picture on screen. The only per-frame uploads are the 16-byte
+// uniform below and the 16-byte count arguments, so the dot count is limited
+// by fill rate rather than by upload bandwidth.
 
 struct Uniforms {
     time: f32,
@@ -15,8 +16,8 @@ struct Uniforms {
 struct CountArgs {
     total_dots: u32,
     seed: u32,
-    pad0: u32,
-    pad1: u32,
+    time: f32,
+    pad: u32,
 }
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -44,6 +45,22 @@ fn dot_position(index: u32, seed: u32) -> vec2<f32> {
     return vec2<f32>(f32(h & 0xffffu), f32(h >> 16u)) / 65535.0 * 2.0 - 1.0;
 }
 
+// Where dot `index` is drawn at `time`. Shared by the vertex shader and the
+// count pass so the two can never disagree about what is on screen.
+fn dot_animated_position(index: u32, seed: u32, time: f32) -> vec2<f32> {
+    let start = dot_position(index, seed);
+
+    // A second hash gives each dot its own direction and speed.
+    let motion = hash32(dot_hash(index, seed) ^ 0x9e3779b9u);
+    let angle = f32(motion & 0xffffu) / 65535.0 * 6.2831853;
+    let speed = mix(0.35, 1.0, f32(motion >> 16u) / 65535.0);
+    let velocity = vec2<f32>(cos(angle), sin(angle)) * speed;
+
+    // Ping-pong: a straight line folded back on itself inside [-1, 1]².
+    // At time 0 this returns `start`; the path reflects at each wall.
+    return 1.0 - 4.0 * abs(fract((start + velocity * time + 1.0) * 0.25) - 0.5);
+}
+
 struct VertexOutput {
     @builtin(position) clip: vec4<f32>,
     @location(0) local: vec2<f32>,
@@ -55,17 +72,7 @@ fn vs(
     @builtin(vertex_index) vertex_index: u32,
     @builtin(instance_index) instance_index: u32,
 ) -> VertexOutput {
-    let start = dot_position(instance_index, u.seed);
-
-    // A second hash gives each dot its own direction and speed.
-    let motion = hash32(dot_hash(instance_index, u.seed) ^ 0x9e3779b9u);
-    let angle = f32(motion & 0xffffu) / 65535.0 * 6.2831853;
-    let speed = mix(0.35, 1.0, f32(motion >> 16u) / 65535.0);
-    let velocity = vec2<f32>(cos(angle), sin(angle)) * speed;
-
-    // Ping-pong: a straight line folded back on itself inside [-1, 1]².
-    // At time 0 this returns `start`; the path reflects at each wall.
-    let pos = 1.0 - 4.0 * abs(fract((start + velocity * u.time + 1.0) * 0.25) - 0.5);
+    let pos = dot_animated_position(instance_index, u.seed, u.time);
 
     // Two triangles forming a quad around the dot, so the dot size is not
     // limited by the point-size support of the platform.
@@ -83,8 +90,7 @@ fn vs(
     var out: VertexOutput;
     out.clip = vec4<f32>(pos + offset, 0.0, 1.0);
     out.local = corner;
-    // Colour by the dot's *sample* position, not its animated one, so the
-    // estimate on the page stays honest while the dots bounce across the edge.
+    // Colour by the dot's animated position, matching the per-frame count.
     out.inside = select(0.0, 1.0, dot(pos, pos) <= 1.0);
     return out;
 }
@@ -103,7 +109,7 @@ fn fs(in: VertexOutput) -> @location(0) vec4<f32> {
     return vec4<f32>(color, alpha);
 }
 
-// Reuses `dot_position`, so the count is taken from exactly the same samples
+// Reuses `dot_animated_position`, so the count is taken from exactly the frame
 // the vertex shader draws. Invocations stride over the dot range and add their
 // local total once, which keeps global atomic traffic low at large counts.
 const COUNT_WORKGROUP_SIZE: u32 = 256u;
@@ -118,7 +124,7 @@ fn count_inside(
     var inside = 0u;
 
     while (index < count_args.total_dots) {
-        let sample = dot_position(index, count_args.seed);
+        let sample = dot_animated_position(index, count_args.seed, count_args.time);
         if (dot(sample, sample) <= 1.0) {
             inside += 1u;
         }
