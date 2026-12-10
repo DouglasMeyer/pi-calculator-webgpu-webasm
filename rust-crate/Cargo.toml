@@ -7,7 +7,9 @@ version = "0.1.0"
 edition = "2021"
 
 [lib]
-crate-type = ["cdylib"]
+# `rlib` lets `cargo test` run the sampling tests on the host; wasm-pack only
+# uses the `cdylib`.
+crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 wasm-bindgen = "0.2"

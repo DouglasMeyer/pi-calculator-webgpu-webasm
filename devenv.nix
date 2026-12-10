@@ -18,6 +18,8 @@
 
   # 3. Include Wasm packaging & optimization tools
   packages = with pkgs; [
+    git
+    bash-completion
     wasm-pack
     wasm-bindgen-cli
     binaryen # Provides wasm-opt
@@ -30,6 +32,23 @@
 
   processes.frontend.exec = ''
     cd frontend && npm run dev
+  '';
+
+  git-hooks.hooks = {
+    treefmt.enable = true;
+    clippy.enable = true;
+  };
+
+  enterShell = ''
+    # Load standard bash-completion framework
+    if [ -f "${pkgs.bash-completion}/etc/profile.d/bash_completion.sh" ]; then
+      source "${pkgs.bash-completion}/etc/profile.d/bash_completion.sh"
+    fi
+
+    # Load Git's specific tab-completion script
+    if [ -f "${pkgs.git}/share/bash-completion/completions/git" ]; then
+      source "${pkgs.git}/share/bash-completion/completions/git"
+    fi
   '';
 }
 

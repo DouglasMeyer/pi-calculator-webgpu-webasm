@@ -6,26 +6,65 @@ pub fn init() {
     console_error_panic_hook::set_once();
 }
 
-/// Count how many randomly sampled dots fall inside the unit circle.
+// ---------------------------------------------------------------------------
+// Shared sampling
+//
+// The dots are never stored or uploaded. The vertex shader derives dot `i`
+// from `hash32(i + seed * GOLDEN)`, and Rust runs the exact same hash to decide
+// which of those dots fall inside the circle. Every step is integer-only (plus
+// one `u16 -> f32` conversion, which is exact), so the two sides agree
+// bit-for-bit and the reported count always describes the picture on screen.
+//
+// Note the seed *shifts* the hash stream rather than XOR-ing the index: XOR
+// only permutes which dot gets which sample, so a different seed would produce
+// the same dot count and an identical picture, just with dots reordered.
+//
+// `hash32` in `frontend/src/dot.wgsl` must stay identical to this function.
+// ---------------------------------------------------------------------------
+
+const HASH_MUL_A: u32 = 0x7feb_352d;
+const HASH_MUL_B: u32 = 0x846c_a68b;
+/// Odd multiplier used to turn a seed into a well-spread stream offset.
+const GOLDEN: u32 = 0x9e37_79b9;
+
+#[inline]
+fn hash32(mut h: u32) -> u32 {
+    h ^= h >> 16;
+    h = h.wrapping_mul(HASH_MUL_A);
+    h ^= h >> 15;
+    h = h.wrapping_mul(HASH_MUL_B);
+    h ^= h >> 16;
+    h
+}
+
+/// Sample position for dot `index`, identical to `dot_position` in the shader.
 ///
-/// This is used by the frontend to estimate PI as:
-/// `pi ≈ 4 * dots_in_circle / total_dots`
+/// Returns `(x, y)` in `[-1, 1]²`; the unit circle inscribed in that square has
+/// area `π / 4`.
+#[inline]
+fn dot_hash(index: u32, seed: u32) -> u32 {
+    hash32(index.wrapping_add(seed.wrapping_mul(GOLDEN)))
+}
+
+#[inline]
+fn dot_position(index: u32, seed: u32) -> (f32, f32) {
+    let h = dot_hash(index, seed);
+    let x = (h & 0xffff) as f32 / 65535.0 * 2.0 - 1.0;
+    let y = (h >> 16) as f32 / 65535.0 * 2.0 - 1.0;
+    (x, y)
+}
+
+/// Count how many of the first `total_dots` samples fall inside the unit circle.
 ///
-/// A simple deterministic PRNG is used so the result depends only on `total_dots`.
+/// This is the same set of dots the WebGPU shader draws, so the frontend can
+/// estimate PI as `4 * dots_in_circle / total_dots` and have the number match
+/// what the user sees. `seed` selects a different deterministic sample.
 #[wasm_bindgen]
-pub fn count_dots_in_circle(total_dots: u32) -> u32 {
+pub fn dots_in_circle(total_dots: u32, seed: u32) -> u32 {
     let mut inside: u32 = 0;
-    let mut state: u32 = 0xDEAD_BEEF;
 
-    for _ in 0..total_dots {
-        // Generate x in [-1.0, 1.0]
-        state = lcg_next(state);
-        let x = u32_to_unit_range(state);
-
-        // Generate y in [-1.0, 1.0]
-        state = lcg_next(state);
-        let y = u32_to_unit_range(state);
-
+    for index in 0..total_dots {
+        let (x, y) = dot_position(index, seed);
         if x * x + y * y <= 1.0 {
             inside += 1;
         }
@@ -34,22 +73,32 @@ pub fn count_dots_in_circle(total_dots: u32) -> u32 {
     inside
 }
 
-/// Convenience wrapper that returns the PI estimate directly.
-#[wasm_bindgen]
-pub fn estimate_pi(total_dots: u32) -> f64 {
-    if total_dots == 0 {
-        return 0.0;
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hash_is_deterministic_and_avalanches() {
+        assert_eq!(hash32(0), hash32(0));
+        assert_ne!(hash32(0), hash32(1));
+        assert_eq!(hash32(0xDEAD_BEEF), hash32(0xDEAD_BEEF));
     }
 
-    let inside = count_dots_in_circle(total_dots) as f64;
-    4.0 * inside / (total_dots as f64)
-}
+    #[test]
+    fn positions_stay_inside_the_square() {
+        for index in 0..10_000 {
+            let (x, y) = dot_position(index, 7);
+            assert!((-1.0..=1.0).contains(&x), "x out of range: {x}");
+            assert!((-1.0..=1.0).contains(&y), "y out of range: {y}");
+        }
+    }
 
-// linear congruental generator (LCG) for deterministic pseudo-random number generation
-fn lcg_next(state: u32) -> u32 {
-    state.wrapping_mul(1664525).wrapping_add(1013904223)
-}
-
-fn u32_to_unit_range(value: u32) -> f64 {
-    (value as f64 / u32::MAX as f64) * 2.0 - 1.0
+    #[test]
+    fn seeds_produce_different_samples() {
+        assert_ne!(
+            dots_in_circle(10_000, 0),
+            dots_in_circle(10_000, 1),
+            "changing the seed should resample the dots"
+        );
+    }
 }
