@@ -1,10 +1,9 @@
-// Dots are generated entirely on the GPU: dot `i` is placed by hashing
-// `i ^ seed` and animated by folding a straight-line path back inside the
-// square. The only data sent per frame is the 16-byte uniform below, so the
-// dot count is limited by fill rate rather than by upload bandwidth.
-//
-// `hash32` and `dot_position` must stay identical to their counterparts in
-// `rust-crate/src/lib.rs`, which counts the same dots to estimate PI.
+// Dots are generated entirely on the GPU: dot `i` is placed by hashing a
+// seed-shifted index and animated by folding a straight-line path back inside
+// the square. The same sampling functions count how many dots fall inside the
+// circle, so the reported estimate always describes the picture on screen.
+// The only data sent per frame is the 16-byte uniform below, so the dot count
+// is limited by fill rate rather than by upload bandwidth.
 
 struct Uniforms {
     time: f32,
@@ -13,7 +12,16 @@ struct Uniforms {
     seed: u32,
 }
 
+struct CountArgs {
+    total_dots: u32,
+    seed: u32,
+    pad0: u32,
+    pad1: u32,
+}
+
 @group(0) @binding(0) var<uniform> u: Uniforms;
+@group(0) @binding(1) var<uniform> count_args: CountArgs;
+@group(0) @binding(2) var<storage, read_write> inside_count: atomic<u32>;
 
 fn hash32(h0: u32) -> u32 {
     var h = h0;
@@ -25,13 +33,14 @@ fn hash32(h0: u32) -> u32 {
     return h;
 }
 
-fn dot_hash(index: u32) -> u32 {
-    // Seed shifts the hash stream; see the note in rust-crate/src/lib.rs.
-    return hash32(index + u.seed * 0x9e3779b9u);
+fn dot_hash(index: u32, seed: u32) -> u32 {
+    // Seed shifts the hash stream rather than XOR-ing the index: XOR only
+    // permutes which dot gets which sample, producing an identical picture.
+    return hash32(index + seed * 0x9e3779b9u);
 }
 
-fn dot_position(index: u32) -> vec2<f32> {
-    let h = dot_hash(index);
+fn dot_position(index: u32, seed: u32) -> vec2<f32> {
+    let h = dot_hash(index, seed);
     return vec2<f32>(f32(h & 0xffffu), f32(h >> 16u)) / 65535.0 * 2.0 - 1.0;
 }
 
@@ -46,10 +55,10 @@ fn vs(
     @builtin(vertex_index) vertex_index: u32,
     @builtin(instance_index) instance_index: u32,
 ) -> VertexOutput {
-    let start = dot_position(instance_index);
+    let start = dot_position(instance_index, u.seed);
 
     // A second hash gives each dot its own direction and speed.
-    let motion = hash32(dot_hash(instance_index) ^ 0x9e3779b9u);
+    let motion = hash32(dot_hash(instance_index, u.seed) ^ 0x9e3779b9u);
     let angle = f32(motion & 0xffffu) / 65535.0 * 6.2831853;
     let speed = mix(0.35, 1.0, f32(motion >> 16u) / 65535.0);
     let velocity = vec2<f32>(cos(angle), sin(angle)) * speed;
@@ -92,4 +101,31 @@ fn fs(in: VertexOutput) -> @location(0) vec4<f32> {
     let inside_color = vec3<f32>(0.50, 0.96, 0.70);
     let color = mix(outside_color, inside_color, in.inside);
     return vec4<f32>(color, alpha);
+}
+
+// Reuses `dot_position`, so the count is taken from exactly the same samples
+// the vertex shader draws. Invocations stride over the dot range and add their
+// local total once, which keeps global atomic traffic low at large counts.
+const COUNT_WORKGROUP_SIZE: u32 = 256u;
+
+@compute @workgroup_size(COUNT_WORKGROUP_SIZE)
+fn count_inside(
+    @builtin(global_invocation_id) id: vec3<u32>,
+    @builtin(num_workgroups) groups: vec3<u32>,
+) {
+    let stride = COUNT_WORKGROUP_SIZE * groups.x;
+    var index = id.x;
+    var inside = 0u;
+
+    while (index < count_args.total_dots) {
+        let sample = dot_position(index, count_args.seed);
+        if (dot(sample, sample) <= 1.0) {
+            inside += 1u;
+        }
+        index += stride;
+    }
+
+    if (inside > 0u) {
+        atomicAdd(&inside_count, inside);
+    }
 }

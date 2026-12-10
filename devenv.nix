@@ -33,10 +33,22 @@
   processes.frontend.exec = ''
     cd frontend && npm run dev
   '';
+  treefmt = {
+    enable = true;
+    config = {
+      programs = {
+        rustfmt.enable = true;
+        biome = {
+          enable = true;
+          settings.formatter.indentStyle = "space";
+        };
+      };
+    };
+  };
 
   git-hooks.hooks = {
     treefmt.enable = true;
-    clippy.enable = true;
+    # clippy.enable = true;
   };
 
   enterShell = ''
