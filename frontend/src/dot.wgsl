@@ -2,27 +2,27 @@
 // seed-shifted index and animated by folding a straight-line path back inside
 // the square. The same sampling and animation functions count how many dots
 // are inside the circle *on this frame*, so the reported estimate always
-// describes the picture on screen. The only per-frame uploads are the 16-byte
-// uniform below and the 16-byte count arguments, so the dot count is limited
-// by fill rate rather than by upload bandwidth.
+// describes the picture on screen. The only per-frame upload is the small
+// uniform below, so the dot count is limited by fill rate rather than by upload
+// bandwidth.
+
+const GOLDEN: u32 = 0x9e3779b9u;
+const TAU: f32 = 6.2831853;
 
 struct Uniforms {
     time: f32,
     aspect: f32,
     size: f32,
     seed: u32,
-}
-
-struct CountArgs {
     total_dots: u32,
-    seed: u32,
-    time: f32,
-    pad: u32,
+    // Pad the struct to 32 bytes for the uniform address space.
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
 }
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
-@group(0) @binding(1) var<uniform> count_args: CountArgs;
-@group(0) @binding(2) var<storage, read_write> inside_count: atomic<u32>;
+@group(0) @binding(1) var<storage, read_write> inside_count: atomic<u32>;
 
 fn hash32(h0: u32) -> u32 {
     var h = h0;
@@ -37,23 +37,23 @@ fn hash32(h0: u32) -> u32 {
 fn dot_hash(index: u32, seed: u32) -> u32 {
     // Seed shifts the hash stream rather than XOR-ing the index: XOR only
     // permutes which dot gets which sample, producing an identical picture.
-    return hash32(index + seed * 0x9e3779b9u);
+    return hash32(index + seed * GOLDEN);
 }
 
-fn dot_position(index: u32, seed: u32) -> vec2<f32> {
-    let h = dot_hash(index, seed);
-    return vec2<f32>(f32(h & 0xffffu), f32(h >> 16u)) / 65535.0 * 2.0 - 1.0;
+fn dot_position(hash: u32) -> vec2<f32> {
+    return unpack2x16unorm(hash) * 2.0 - 1.0;
 }
 
 // Where dot `index` is drawn at `time`. Shared by the vertex shader and the
 // count pass so the two can never disagree about what is on screen.
 fn dot_animated_position(index: u32, seed: u32, time: f32) -> vec2<f32> {
-    let start = dot_position(index, seed);
+    let h = dot_hash(index, seed);
+    let start = dot_position(h);
 
     // A second hash gives each dot its own direction and speed.
-    let motion = hash32(dot_hash(index, seed) ^ 0x9e3779b9u);
-    let angle = f32(motion & 0xffffu) / 65535.0 * 6.2831853;
-    let speed = mix(0.35, 1.0, f32(motion >> 16u) / 65535.0);
+    let random = unpack2x16unorm(hash32(h ^ GOLDEN));
+    let angle = random.x * TAU;
+    let speed = mix(0.35, 1.0, random.y);
     let velocity = vec2<f32>(cos(angle), sin(angle)) * speed;
 
     // Ping-pong: a straight line folded back on itself inside [-1, 1]².
@@ -64,7 +64,7 @@ fn dot_animated_position(index: u32, seed: u32, time: f32) -> vec2<f32> {
 struct VertexOutput {
     @builtin(position) clip: vec4<f32>,
     @location(0) local: vec2<f32>,
-    @location(1) inside: f32,
+    @location(1) @interpolate(flat) inside: f32,
 }
 
 @vertex
@@ -76,7 +76,7 @@ fn vs(
 
     // Two triangles forming a quad around the dot, so the dot size is not
     // limited by the point-size support of the platform.
-    var corners = array<vec2<f32>, 6>(
+    let corners = array<vec2<f32>, 6>(
         vec2<f32>(-1.0, -1.0),
         vec2<f32>(1.0, -1.0),
         vec2<f32>(-1.0, 1.0),
@@ -120,15 +120,13 @@ fn count_inside(
     @builtin(num_workgroups) groups: vec3<u32>,
 ) {
     let stride = COUNT_WORKGROUP_SIZE * groups.x;
-    var index = id.x;
     var inside = 0u;
 
-    while (index < count_args.total_dots) {
-        let sample = dot_animated_position(index, count_args.seed, count_args.time);
+    for (var index = id.x; index < u.total_dots; index += stride) {
+        let sample = dot_animated_position(index, u.seed, u.time);
         if (dot(sample, sample) <= 1.0) {
             inside += 1u;
         }
-        index += stride;
     }
 
     if (inside > 0u) {

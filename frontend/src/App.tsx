@@ -1,10 +1,4 @@
-import {
-  type ChangeEvent,
-  useCallback,
-  useEffect,
-  useRef,
-  useState,
-} from "react";
+import { useEffect, useRef, useState, type ChangeEvent } from "react";
 import { createDotRenderer, type DotRenderer } from "./dotRenderer";
 import init from "./pkg/rust_crate";
 import "./App.css";
@@ -13,6 +7,8 @@ const MIN_DOTS = 1_000;
 const MAX_DOTS = 2_000_000;
 const DEFAULT_DOTS = 100_000;
 const SLIDER_STEPS = 1_000;
+
+const NUMBER_FORMAT = new Intl.NumberFormat("en-US");
 
 /** The slider is logarithmic so the low end (where dots are sparse) is usable. */
 const sliderToDots = (value: number) =>
@@ -25,36 +21,31 @@ const dotsToSlider = (dots: number) =>
 
 function App() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
-  const rendererRef = useRef<DotRenderer | null>(null);
 
+  const [renderer, setRenderer] = useState<DotRenderer | null>(null);
   const [slider, setSlider] = useState(() => dotsToSlider(DEFAULT_DOTS));
   const [seed, setSeed] = useState(0);
   const [inside, setInside] = useState<number | null>(null);
-  const [wasmReady, setWasmReady] = useState(false);
-  const [rendererReady, setRendererReady] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const numberOfDots = sliderToDots(slider);
 
   useEffect(() => {
     let disposed = false;
-    let renderer: DotRenderer | null = null;
+    let created: DotRenderer | null = null;
 
     const boot = async () => {
       try {
         await init();
-        if (disposed) return;
-        setWasmReady(true);
+        if (disposed || !canvasRef.current) return;
 
-        if (!canvasRef.current) return;
-        renderer = await createDotRenderer(canvasRef.current);
+        created = await createDotRenderer(canvasRef.current);
         if (disposed) {
-          renderer.destroy();
+          created.destroy();
           return;
         }
 
-        rendererRef.current = renderer;
-        setRendererReady(true);
+        setRenderer(created);
       } catch (cause) {
         if (!disposed) {
           setError(cause instanceof Error ? cause.message : String(cause));
@@ -66,46 +57,35 @@ function App() {
 
     return () => {
       disposed = true;
-      renderer?.destroy();
-      rendererRef.current = null;
-      setRendererReady(false);
+      created?.destroy();
+      setRenderer(null);
     };
   }, []);
 
   useEffect(() => {
-    if (rendererReady) rendererRef.current?.setCount(numberOfDots);
-  }, [numberOfDots, rendererReady]);
-
-  useEffect(() => {
-    if (rendererReady) rendererRef.current?.setSeed(seed);
-  }, [seed, rendererReady]);
-
-  useEffect(() => {
-    if (!rendererReady) return;
-
-    const renderer = rendererRef.current;
     if (!renderer) return;
+    renderer.setCount(numberOfDots);
+    renderer.setSeed(seed);
+  }, [renderer, numberOfDots, seed]);
 
-    return renderer.onSample(setInside);
-  }, [rendererReady]);
+  useEffect(() => {
+    return renderer?.onSample(setInside);
+  }, [renderer]);
 
-  const changeNumberOfDots = useCallback(
-    (event: ChangeEvent<HTMLInputElement>) => {
-      setInside(null);
-      setSlider(Number(event.target.value));
-    },
-    [],
-  );
+  const changeSlider = (event: ChangeEvent<HTMLInputElement>) => {
+    const value = Number(event.target.value)
+    setInside(null);
+    setSlider(value);
+  };
 
-  const resample = useCallback(() => {
+  const resample = () => {
     setInside(null);
     setSeed((current) => (current + 1) % 0x7fffffff);
-  }, []);
+  };
 
-  const pending = inside === null;
-  const piEstimate =
-    inside !== null && numberOfDots > 0 ? (4 * inside) / numberOfDots : 0;
-  const piError = Math.abs(piEstimate - Math.PI);
+  const piEstimate = inside === null ? null : (4 * inside) / numberOfDots;
+  const piError =
+    piEstimate === null ? null : Math.abs(piEstimate - Math.PI);
 
   return (
     <main className="app">
@@ -134,19 +114,19 @@ function App() {
       <dl className="readout">
         <div>
           <dt>π estimate</dt>
-          <dd>{pending ? "…" : piEstimate.toFixed(6)}</dd>
+          <dd>{piEstimate === null ? "…" : piEstimate.toFixed(6)}</dd>
         </div>
         <div>
           <dt>error</dt>
-          <dd>{pending ? "…" : piError.toFixed(6)}</dd>
+          <dd>{piError === null ? "…" : piError.toFixed(6)}</dd>
         </div>
         <div>
           <dt>inside</dt>
-          <dd>{pending ? "…" : inside.toLocaleString("en-US")}</dd>
+          <dd>{inside === null ? "…" : NUMBER_FORMAT.format(inside)}</dd>
         </div>
         <div>
           <dt>dots</dt>
-          <dd>{numberOfDots.toLocaleString("en-US")}</dd>
+          <dd>{NUMBER_FORMAT.format(numberOfDots)}</dd>
         </div>
       </dl>
 
@@ -158,7 +138,7 @@ function App() {
             min={0}
             max={SLIDER_STEPS}
             value={slider}
-            onChange={changeNumberOfDots}
+            onChange={changeSlider}
           />
         </label>
         <button type="button" onClick={resample}>
@@ -178,7 +158,7 @@ function App() {
       </p>
 
       {error && <p className="error">{error}</p>}
-      {!wasmReady && !error && <p className="status">Loading WASM…</p>}
+      {!renderer && !error && <p className="status">Loading…</p>}
     </main>
   );
 }

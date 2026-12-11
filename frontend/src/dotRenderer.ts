@@ -6,7 +6,8 @@ const DOT_RADIUS_PX = 1.2;
 /** Motion is periodic; wrapping keeps `f32` precision good on long sessions. */
 const TIME_WRAP_SECONDS = 600;
 
-const UNIFORM_BYTES = 16;
+/** Size of the `Uniforms` struct in `dot.wgsl`, padded for uniform layout. */
+const UNIFORM_BYTES = 32;
 
 /** Must match `@workgroup_size` on `count_inside` in `dot.wgsl`. */
 const COUNT_WORKGROUP_SIZE = 256;
@@ -17,7 +18,6 @@ const COUNT_WORKGROUP_SIZE = 256;
  */
 const COUNT_MAX_WORKGROUPS = 256;
 
-const COUNT_ARGS_BYTES = 16;
 const COUNT_RESULT_BYTES = 4;
 
 /**
@@ -42,6 +42,8 @@ const BLEND: GPUBlendState = {
   },
 };
 
+type SampleListener = (inside: number) => void;
+
 export type DotRenderer = {
   /** Number of dots to draw. Positions come from the shader, so this is free. */
   setCount(count: number): void;
@@ -52,17 +54,16 @@ export type DotRenderer = {
    * called after each frame for which a count was read back. Returns an
    * unsubscribe function.
    */
-  onSample(listener: (inside: number) => void): () => void;
+  onSample(listener: SampleListener): () => void;
   destroy(): void;
 };
 
 /**
  * Sets up a WebGPU render pass that draws `count` bouncing dots and returns
  * handles for changing the count and seed. Positions never leave the GPU: the
- * only per-frame uploads are a 16-byte uniform and 16-byte count arguments. A
- * compute pass sharing the shader's animation functions counts the dots inside
- * the circle each frame, and the result is read back without stalling the
- * render loop.
+ * only per-frame upload is a small uniform. A compute pass sharing the shader's
+ * animation functions counts the dots inside the circle each frame, and the
+ * result is read back without stalling the render loop.
  */
 export async function createDotRenderer(
   canvas: HTMLCanvasElement,
@@ -119,12 +120,6 @@ export async function createDotRenderer(
     usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
   });
 
-  const countArgsBuffer = device.createBuffer({
-    label: "dot count arguments",
-    size: COUNT_ARGS_BYTES,
-    usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-  });
-
   const countResultBuffer = device.createBuffer({
     label: "dot count result",
     size: COUNT_RESULT_BYTES,
@@ -149,11 +144,6 @@ export async function createDotRenderer(
   const uniformFloats = new Float32Array(uniformBytes);
   const uniformUints = new Uint32Array(uniformBytes);
 
-  const countArgsBytes = new ArrayBuffer(COUNT_ARGS_BYTES);
-  const countArgsUints = new Uint32Array(countArgsBytes);
-  const countArgsFloats = new Float32Array(countArgsBytes);
-  const zeroCount = new Uint32Array(1);
-
   const bindGroup = device.createBindGroup({
     layout: pipeline.getBindGroupLayout(0),
     entries: [{ binding: 0, resource: { buffer: uniformBuffer } }],
@@ -163,12 +153,12 @@ export async function createDotRenderer(
     label: "dot counting",
     layout: countPipeline.getBindGroupLayout(0),
     entries: [
-      { binding: 1, resource: { buffer: countArgsBuffer } },
-      { binding: 2, resource: { buffer: countResultBuffer } },
+      { binding: 0, resource: { buffer: uniformBuffer } },
+      { binding: 1, resource: { buffer: countResultBuffer } },
     ],
   });
 
-  const sampleListeners = new Set<(inside: number) => void>();
+  const sampleListeners = new Set<SampleListener>();
 
   let count = 0;
   let seed = 0;
@@ -202,12 +192,8 @@ export async function createDotRenderer(
     const slot = readbackBusy.indexOf(false);
     if (slot === -1) return null;
 
-    countArgsUints[0] = count >>> 0;
-    countArgsUints[1] = seed >>> 0;
-    countArgsFloats[2] = elapsed;
-    countArgsUints[3] = 0;
-    device.queue.writeBuffer(countArgsBuffer, 0, countArgsBytes);
-    device.queue.writeBuffer(countResultBuffer, 0, zeroCount);
+    // The count pass reads `total_dots` from the uniform uploaded this frame.
+    encoder.clearBuffer(countResultBuffer);
 
     const pass = encoder.beginComputePass({ label: "count dots" });
     pass.setPipeline(countPipeline);
@@ -271,6 +257,7 @@ export async function createDotRenderer(
     // Half-extent of the quad in clip-space x units: 1px = 2 / width.
     uniformFloats[2] = (DOT_RADIUS_PX * 2) / width;
     uniformUints[3] = seed >>> 0;
+    uniformUints[4] = count >>> 0;
     device.queue.writeBuffer(uniformBuffer, 0, uniformBytes);
 
     const encoder = device.createCommandEncoder();
@@ -307,7 +294,7 @@ export async function createDotRenderer(
     setSeed(nextSeed: number) {
       seed = nextSeed >>> 0;
     },
-    onSample(listener: (inside: number) => void) {
+    onSample(listener: SampleListener) {
       sampleListeners.add(listener);
       return () => {
         sampleListeners.delete(listener);
@@ -318,7 +305,6 @@ export async function createDotRenderer(
       cancelAnimationFrame(requestId);
       sampleListeners.clear();
       uniformBuffer.destroy();
-      countArgsBuffer.destroy();
       countResultBuffer.destroy();
       for (const buffer of countReadbackBuffers) buffer.destroy();
       device.destroy();
