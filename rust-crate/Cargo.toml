@@ -14,7 +14,9 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
-wgpu = "24.0" # Check latest version compatible with your target browsers
+# The fallback renderer only needs the WebGL2 (GLES) backend plus WGSL parsing.
+# Dropping the default native backends keeps the wasm bundle smaller.
+wgpu = { version = "24.0", default-features = false, features = ["webgl", "wgsl"] }
 web-sys = { version = "0.3", features = ["Document", "Window", "Element", "HtmlCanvasElement"] }
 console_error_panic_hook = "0.1"
 

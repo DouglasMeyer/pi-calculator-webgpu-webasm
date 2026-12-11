@@ -27,6 +27,13 @@
   max-width: 62ch;
 }
 
+.backend {
+  font-size: 11px;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+  color: var(--text);
+}
+
 .stage {
   position: relative;
   width: 100%;

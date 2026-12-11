@@ -1,7 +1,9 @@
-import { useEffect, useRef, useState, type ChangeEvent } from "react";
+import { type ChangeEvent, useEffect, useRef, useState } from "react";
 import { createDotRenderer, type DotRenderer } from "./dotRenderer";
-import init from "./pkg/rust_crate";
+import { createWebGlDotRenderer } from "./webglRenderer";
 import "./App.css";
+
+type Backend = "webgpu" | "webgl2";
 
 const MIN_DOTS = 1_000;
 const MAX_DOTS = 2_000_000;
@@ -23,6 +25,7 @@ function App() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
 
   const [renderer, setRenderer] = useState<DotRenderer | null>(null);
+  const [backend, setBackend] = useState<Backend | null>(null);
   const [slider, setSlider] = useState(() => dotsToSlider(DEFAULT_DOTS));
   const [seed, setSeed] = useState(0);
   const [inside, setInside] = useState<number | null>(null);
@@ -36,16 +39,43 @@ function App() {
 
     const boot = async () => {
       try {
-        await init();
         if (disposed || !canvasRef.current) return;
+        const canvas = canvasRef.current;
 
-        created = await createDotRenderer(canvasRef.current);
+        // `?renderer=webgl2` forces the fallback, which is handy for testing it
+        // on machines that do support WebGPU.
+        const forced = new URLSearchParams(window.location.search).get(
+          "renderer",
+        );
+        const forceWebGl2 =
+          forced === "webgl2" || forced === "webgl" || forced === "gl";
+
+        let createdRenderer: DotRenderer;
+        try {
+          if (forceWebGl2) {
+            throw new Error("WebGL2 forced by the ?renderer query parameter.");
+          }
+          createdRenderer = await createDotRenderer(canvas);
+          if (!disposed) setBackend("webgpu");
+        } catch (webgpuCause) {
+          if (disposed) return;
+          console.warn(
+            forceWebGl2
+              ? "Skipping WebGPU because ?renderer=webgl2 was requested."
+              : "WebGPU unavailable; falling back to WebGL2.",
+            webgpuCause,
+          );
+          createdRenderer = await createWebGlDotRenderer(canvas);
+          if (!disposed) setBackend("webgl2");
+        }
+
+        created = createdRenderer;
         if (disposed) {
-          created.destroy();
+          createdRenderer.destroy();
           return;
         }
 
-        setRenderer(created);
+        setRenderer(createdRenderer);
       } catch (cause) {
         if (!disposed) {
           setError(cause instanceof Error ? cause.message : String(cause));
@@ -59,6 +89,7 @@ function App() {
       disposed = true;
       created?.destroy();
       setRenderer(null);
+      setBackend(null);
     };
   }, []);
 
@@ -73,7 +104,7 @@ function App() {
   }, [renderer]);
 
   const changeSlider = (event: ChangeEvent<HTMLInputElement>) => {
-    const value = Number(event.target.value)
+    const value = Number(event.target.value);
     setInside(null);
     setSlider(value);
   };
@@ -84,18 +115,22 @@ function App() {
   };
 
   const piEstimate = inside === null ? null : (4 * inside) / numberOfDots;
-  const piError =
-    piEstimate === null ? null : Math.abs(piEstimate - Math.PI);
+  const piError = piEstimate === null ? null : Math.abs(piEstimate - Math.PI);
 
   return (
     <main className="app">
       <header>
         <h1>Monte Carlo π</h1>
         <p className="lede">
-          Every dot is created, animated, and counted by the same WGSL shader —
-          the count is recomputed after every frame, so the estimate moves with
-          the dots as they bounce across the circle.
+          {backend === "webgl2"
+            ? "WebGL2 fallback: every dot is created and animated by one GLSL shader, and the count is reduced on the CPU across a few frames so the estimate keeps up with the dots."
+            : "Every dot is created, animated, and counted by the same WGSL shader — the count is recomputed after every frame, so the estimate moves with the dots as they bounce across the circle."}
         </p>
+        {backend && (
+          <p className="backend">
+            renderer: {backend === "webgpu" ? "WebGPU" : "WebGL2 fallback"}
+          </p>
+        )}
       </header>
 
       <div className="stage">
