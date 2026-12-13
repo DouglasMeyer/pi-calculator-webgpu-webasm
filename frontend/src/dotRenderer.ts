@@ -95,6 +95,8 @@ export async function createDotRenderer(
     code: shaderSource,
   });
 
+  // Pipelines
+
   const pipeline = device.createRenderPipeline({
     label: "dot field",
     layout: "auto",
@@ -113,6 +115,8 @@ export async function createDotRenderer(
     layout: "auto",
     compute: { module, entryPoint: "count_inside" },
   });
+
+  // Buffers
 
   const uniformBuffer = device.createBuffer({
     label: "dot uniforms",

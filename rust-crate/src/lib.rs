@@ -111,7 +111,7 @@ pub struct WebGlDots {
 
 #[wasm_bindgen]
 impl WebGlDots {
-    pub async fn create(canvas: web_sys::HtmlCanvasElement) -> Result<WebGlDots, JsValue> {
+    pub async fn create(canvas: web_sys::HtmlCanvasElement) -> Result<Self, JsValue> {
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
             backends: wgpu::Backends::GL,
             ..Default::default()
@@ -220,7 +220,7 @@ impl WebGlDots {
             }],
         });
 
-        Ok(WebGlDots {
+        Ok(Self {
             canvas,
             _instance: instance,
             surface,
